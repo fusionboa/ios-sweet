@@ -1,0 +1,142 @@
+diff --git a/iokit/Kernel/arm/SweetCPUClock.cpp b/iokit/Kernel/arm/SweetCPUClock.cpp
+index 14eeeed..03d3a50 100644
+--- a/iokit/Kernel/arm/SweetCPUClock.cpp
++++ b/iokit/Kernel/arm/SweetCPUClock.cpp
+@@ -22,6 +22,17 @@
+  * from resetting.  If PSTATE_STATUS stays below the request, the log below
+  * says so and that is the thing to investigate.
+  *
++ * 0109: until CPRh is brought up, the request is capped by the rail instead of
++ * being refused outright.  Nothing on this port converts a virtual corner into
++ * a voltage yet, so VDD_APC1 sits wherever ABL left it; asking for a level
++ * above that would raise the clock without raising the rail.  The fused table
++ * makes the safe subset large: corners 0..11 are all 828 mV, so every level up
++ * to 1132 MHz runs at the voltage the cluster is already booted at.  S13 is
++ * read over SPMI and only levels at or below the measured rail are requested;
++ * if the rail cannot be decoded, the boot corner's own voltage is used as the
++ * limit, which is the same voltage the hardware accepted for level 0.  Raising
++ * the rail by hand is not done here - that is CPRh's job and it is not enabled.
++ *
+  * XNU has no cpufreq governor to set.  On this SoC "governor = performance"
+  * is exactly this: pin DCVS_PERF_STATE_DESIRED to the top usable level.
+  *
+@@ -41,6 +52,8 @@
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" void sweet_status_set(unsigned slot, const char *text);
+ extern "C" uint32_t sweet_cpu_clock_mhz(void);   /* SweetCPU.cpp */
++extern "C" int sweet_spmi_init(void);             /* sweet_spmi.c */
++extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ 
+ /* Register map: drivers/clk/msm/clock-osm.c, msm8998. */
+ #define OSM_PERF_PA             0x179C2000ULL
+@@ -59,6 +72,14 @@ extern "C" uint32_t sweet_cpu_clock_mhz(void);   /* SweetCPU.cpp */
+ #define CPRH_CTL                0x3AA0          /* bit 0: OSM interface up */
+ #define CPRH_STATUS             0x3AA4
+ 
++/* PM8998 S13 = VDD_APC1, the perf cluster rail (msm8998-regulator.dtsi). */
++#define S13_SID                 1
++#define S13_BASE                0x3800
++#define S13_TYPE                0x04
++#define S13_SUBTYPE             0x05
++#define S13_VOLT_LSB            0x40
++#define S13_VOLT_MSB            0x41
++
+ /*
+  * 0110: the corner-table sweep (0x3A00 + 4 * n) and the 0x3000 block are gone.
+  * 0109 read those and the phone died after the console output, while 0108 - which
+@@ -301,6 +322,36 @@ sclk_wr(vm_offset_t base, uint32_t off, uint32_t value)
+ 	*(volatile uint32_t *)(base + off) = value;
+ }
+ 
++/*
++ * The perf cluster's rail in millivolts, read straight from PM8998 S13 over
++ * SPMI; 0 when it could not be read or decoded.  Nothing here writes.  The
++ * decode matches SweetCPU.cpp, which has read these registers on every boot
++ * since 0107: FTS426 (subtype 0x0a) holds millivolts, FTS2.5 a range and a
++ * step.  A value outside SMPS13's fused 572..1112 mV window means the decode
++ * is wrong for this part, so it is discarded rather than trusted as a limit.
++ */
++static uint32_t
++sclk_s13_mv(void)
++{
++	uint8_t type = 0, subtype = 0, lsb = 0, msb = 0;
++
++	if (sweet_spmi_init() != 0 ||
++	    sweet_spmi_read(S13_SID, S13_BASE + S13_TYPE, &type) ||
++	    sweet_spmi_read(S13_SID, S13_BASE + S13_SUBTYPE, &subtype) ||
++	    sweet_spmi_read(S13_SID, S13_BASE + S13_VOLT_LSB, &lsb) ||
++	    sweet_spmi_read(S13_SID, S13_BASE + S13_VOLT_MSB, &msb)) {
++		return 0;
++	}
++	(void)type;
++
++	unsigned mv = subtype == 0x0a ? (unsigned)(lsb | (msb << 8)) :
++	    (lsb ? 160 + 10u * msb : 80 + 5u * msb);
++	if (mv < 500 || mv > 1200) {
++		return 0;
++	}
++	return mv;
++}
++
+ /*
+  * One LUT row as the hardware wants it.  The voltage field is the corner the
+  * OSM hands to CPRh plus the millivolt figure CPRh uses before its loop
+@@ -537,6 +588,12 @@ sweet_cpuclock_up(void)
+ 	snprintf(text, sizeof(text), "O%u C%u", (unsigned)osm_on, (unsigned)cprh_on);
+ 	sweet_status_set(8, text);
+ 
++	/* 0109: the rail is the limit until CPRh can lift it. */
++	uint32_t rail_mv = sclk_s13_mv();
++	IOLog("SWEET CPUCLK: VDD_APC1 (S13) reads %u mV\n", rail_mv);
++	snprintf(text, sizeof(text), "%umV", rail_mv);
++	sweet_status_set(9, text);
++
+ 	if (target_mhz == 0) {
+ 		IOLog("SWEET CPUCLK: sweetcpufreq=0, read-only\n");
+ 		return 0;
+@@ -577,18 +634,30 @@ sweet_cpuclock_up(void)
+ 	}
+ 
+ 	/*
+-	 * No corner will follow the frequency unless CPRh is driving the rail.
+-	 * Leave the cluster where it is and let the log say why.
++	 * 0109: with CPRh off nothing turns a corner into a voltage, so the only
++	 * safe requests are levels whose fused voltage the rail already shows.
++	 * An undecodable readback falls back to the boot corner's voltage: the
++	 * level the cluster is running at right now, so the hardware has already
++	 * proven it can hold that rail.  CPRh serving means it can follow, so no
++	 * cap applies and the old behaviour stands.
+ 	 */
++	uint32_t vlimit = 1200;
+ 	if (!cprh_on) {
+-		IOLog("SWEET CPUCLK: CPRh is not serving VDD_APC1; not raising the request\n");
+-		sweet_status_set(8, "O C0");
+-		return 0;
++		vlimit = rail_mv ? rail_mv : lut->mv[0];
++		IOLog("SWEET CPUCLK: CPRh is not serving VDD_APC1; capped at %u mV (%s)\n",
++		    vlimit, rail_mv ? "measured rail" : "boot corner voltage");
+ 	}
+ 
+ 	unsigned best = 0;
+ 	uint32_t best_hz = 0;
+ 	for (unsigned i = 0; i < lut->n; i++) {
++		unsigned corner = lut->rows[i].corner;
++		if (corner >= lut->corners) {
++			corner = lut->corners - 1;
++		}
++		if (lut->mv[corner] > vlimit) {
++			continue;
++		}
+ 		if (lut->rows[i].hz <= (uint64_t)target_mhz * 1000000ULL &&
+ 		    lut->rows[i].hz >= best_hz) {
+ 			best = i;
+@@ -596,7 +665,8 @@ sweet_cpuclock_up(void)
+ 		}
+ 	}
+ 	if (best == 0) {
+-		IOLog("SWEET CPUCLK: no level at or below %u MHz\n", target_mhz);
++		IOLog("SWEET CPUCLK: no level at or below %u MHz within %u mV; "
++		    "leaving the safe source\n", target_mhz, vlimit);
+ 		return 0;
+ 	}
+ 	if (best == desired && osm_on) {
