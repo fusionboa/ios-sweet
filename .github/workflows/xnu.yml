@@ -40,7 +40,11 @@ jobs:
     # have left. The steps below print iig's version and whether the generated
     # IOKit stubs reference IORPC.kernelContent, so a failure here names its own
     # cause instead of looking like a random compile error.
-    runs-on: macos-15
+    #
+    # The arm64 labels (macos-15, macos-latest) are not acquirable on a free
+    # account: the job dies unacquired after ~15 minutes. macos-15-intel is a
+    # standard 4-core hosted runner and cross-compiles the arm64 kernel fine.
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
